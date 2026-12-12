@@ -1,0 +1,46 @@
+# Credentials, sessions and runtime artifacts
+/supabase/.temp/
+/backend/.env
+.env
+.env.*
+!.env.example
+!.env.*.example
+# Never commit local authentication, wearable tokens or database credentials.
+*passToken*
+*passtoken*
+*pas token*
+*credential*.json
+*secret*.json
+*password*.txt
+*.pem
+*.key
+*.p12
+*.pfx
+# Personal exports, local data and meal photographs (including accidental root copies).
+data/
+uploads/
+photos/
+meal_photos/
+exports/
+backups/
+*.csv
+*.parquet
+*.jpg
+*.jpeg
+*.png
+*.heic
+*.webp
+*.avif
+*.sqlite
+*.sqlite3
+*.db
+*.log
+__pycache__/
+.pytest_cache/
+.venv/
+venv/
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+.DS_Store
