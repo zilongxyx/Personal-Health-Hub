@@ -1,21 +1,20 @@
 # Personal Health Hub
 
-阶段 0/1 骨架：Muse VM 的 Python 服务端任务（无公网入站地址）→ Supabase PostgreSQL/PostgREST/Auth/RLS → Vue3 移动优先 PWA。**目前只验证模拟数据；没有真实设备、账号、图片分析或云项目接入。**
+Muse VM 的 Python 出站任务（无公网入站地址）→ Supabase PostgreSQL/PostgREST/Auth/RLS/私有 Storage → Vue3 移动优先 PWA。阶段 0、1、1.5 已完成；**阶段 2 饮食记录模块已实现，待验收**。未接入真实小米账号、Muse 照片识别或正式定时任务。
 
-## 本地验证
+## 本地无凭证测试
 
 ```powershell
 cd backend
 python -m pip install -r requirements.txt
 $env:PYTHONPATH='.'
 python -m pytest -q
-python -m app.jobs.demo_read_write
 cd ../frontend
-npm install
-npm test -- --run
+npm ci
+npm test
 npm run build
 ```
 
-数据库迁移文件位于 `supabase/migrations/`，需使用 Supabase CLI 在**已备份的测试项目**手动应用；本项目不会自行创建云端项目或持有真实服务密钥。服务端采用 Supabase PostgREST 接口，前端只能配置 Publishable/Anon Key。本地 Python 配置位置是 `backend/.env`，可参考 `backend/.env.example` 手动创建；根目录模板仅说明配置字段。`pydantic-settings` 从 `backend/.env` 加载，进程环境变量优先。真实服务端 Secret Key 优先放 Muse Secrets Manager，切勿复制到前端或 Git。未来实际写入任务须用 `HEALTH_USER_ID` 指定已存在的 Auth 用户 UUID，不接受任意客户端传入的身份作为云端数据写入授权。
+Supabase Development 的迁移采用 `supabase/migrations/` 中的版本化 SQL。不要修改已应用的迁移，不要执行 `db reset`。饮食模块由 `MealService` 统一校验 Pydantic JSON 并以普通用户 JWT 调用原子 RPC；前端可手动录入/编辑多种食物、查看营养统计并管理私有图片。详细设计和真实双用户验证见 `docs/MEAL_MODULE_DESIGN.md` 与 `docs/MEAL_MODULE_TEST_REPORT.md`。
 
-设计约定与风险见 `docs/`；阶段报告见 `docs/STAGE_0_1_TEST_REPORT.md`。下一阶段需获用户确认后才开始。
+真实凭证只存本地被 Git 忽略的 `backend/.env` 与 `frontend/.env.local`；服务端 Secret Key 不进入前端。生产环境应使用 Muse Secrets Manager。本地 `python -m app.jobs.verify_meal_cloud` **会在 Development 项目创建合成测试用户与记录**，只有明确计划运行真实云端测试时才执行。普通单元测试不需要凭证，也不会接触个人健康数据。

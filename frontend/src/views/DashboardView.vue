@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { getHealthSummary, type HealthSummary } from '../services/health'
+import MealsView from './MealsView.vue'
 
 const props = defineProps<{ userId: string; displayName: string; isDemo: boolean }>()
 const emit = defineEmits<{ signOut: [] }>()
@@ -39,5 +40,6 @@ onMounted(async () => {
         </div>
       </template>
     </section>
+    <MealsView :user-id="userId" :is-demo="isDemo" />
   </main>
 </template>
