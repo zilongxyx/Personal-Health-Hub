@@ -13,6 +13,7 @@
 *secret*.json
 *password*.txt
 *.pem
+*.crt
 *.key
 *.p12
 *.pfx
