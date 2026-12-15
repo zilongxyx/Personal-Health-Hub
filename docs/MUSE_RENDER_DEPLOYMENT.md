@@ -1,6 +1,10 @@
 # Muse 授权代理 Render Free Development 部署准备
 
-> 仅 Development，非生产，不传照片、不运行模型、不打开 Muse VM 入站。本分支只提供**部署适配**；尚未创建 Render 服务，也没有真实 onrender.com URL、Session Pooler Host 或长期 LOGIN。不得把本机直连 PostgreSQL 与本机自签 HTTPS 测试当作 Render 实测。
+> 仅 Development，非生产，不传照片、不运行模型、不打开 Muse VM 入站。本分支只提供**部署适配**；用户已完成 Render Web Service 基础配置但尚未点击 Deploy；本仓库尚无该服务的真实 onrender.com URL、Session Pooler Host 或长期 LOGIN。不得把本机直连 PostgreSQL 与本机自签 HTTPS 测试当作 Render 实测。
+
+## 独立 ingress 诊断模式
+
+首次点击 Deploy **前**请先按 [Render ingress 诊断方案](MUSE_RENDER_INGRESS_DIAGNOSTIC.md) 切换为独立无业务 Start Command，仅提供独立临时诊断 token；不得配置 Supabase、数据库、Ticket 或 Muse 设备密钥。该服务诊断通过不代表授权代理已就绪；恢复业务命令须另行通过真实 Session Pooler 和安全验收。
 
 ## Render Web Service
 
