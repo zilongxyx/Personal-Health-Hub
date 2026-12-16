@@ -122,7 +122,7 @@ def main():
                 store = PostgresJobStore(user_client, dsn, TicketDeriver(ticket_key))
                 service = MuseAuthorizationService(store, TicketDeriver(ticket_key), {DEVICE})
                 verifier = DeviceVerifier({DEVICE:device_key}, store)
-                app = create_app(service, verifier, {'https://pwa.dev.example'}, require_https=True)
+                app = create_app(service, verifier, {'https://pwa.dev.example'}, transport_mode='strict_https')
                 with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as sock:
                     sock.bind(('127.0.0.1',0))
                     port = sock.getsockname()[1]

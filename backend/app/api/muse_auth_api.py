@@ -6,16 +6,17 @@ the device receives neither user JWTs nor database credentials nor raw tickets.
 """
 from collections import defaultdict, deque
 from ipaddress import ip_address, ip_network
+import re
 from threading import Lock
 from time import monotonic
 from uuid import UUID
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, ValidationError
 from starlette.concurrency import run_in_threadpool
 from app.services.muse_authorization import (
-    ACTION, AuthorizationDenied, DeviceDenied, DeviceVerifier, MealCandidate,
+    AuthorizationDenied, DeviceDenied, DeviceVerifier, MealCandidate,
     MuseAuthorizationService,
 )
 
@@ -34,10 +35,17 @@ class ResultRequest(BaseModel):
 
 
 def create_app(service: MuseAuthorizationService, devices: DeviceVerifier,
-               allowed_origins: set[str], require_https: bool = True,
+               allowed_origins: set[str], transport_mode: str = 'strict_https',
                trusted_proxy_cidrs: tuple[str, ...] = (),
                external_hostname: str | None = None,
                rate_limit_per_minute: int = 120) -> FastAPI:
+    if transport_mode not in {'strict_https', 'edge_tls_only'}:
+        raise ValueError('unknown transport mode')
+    if transport_mode == 'edge_tls_only' and (
+        trusted_proxy_cidrs or not external_hostname or not re.fullmatch(
+            r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.onrender\.com', external_hostname)
+    ):
+        raise ValueError('edge_tls_only requires exact Render Host and no trusted proxy CIDRs')
     networks = tuple(ip_network(part, strict=False) for part in trusted_proxy_cidrs)
     if any(network.prefixlen != network.max_prefixlen for network in networks):
         raise ValueError('trusted proxy requires exact /32 or /128 peer IP')
@@ -60,36 +68,42 @@ def create_app(service: MuseAuthorizationService, devices: DeviceVerifier,
         if request.url.path == '/healthz' and request.method in ('GET', 'HEAD'):
             return await call_next(request)
         peer = request.client.host if request.client else ''
-        try:
-            trusted = bool(networks) and any(ip_address(peer) in network for network in networks)
-        except ValueError:
-            trusted = False
-        forwarded = request.headers.getlist('x-forwarded-proto')
-        if require_https and request.url.scheme != 'https':
-            if not (trusted and forwarded == ['https']):
+        if transport_mode == 'strict_https' and request.url.scheme != 'https':
+            try:
+                trusted = bool(networks) and any(ip_address(peer) in network for network in networks)
+            except ValueError:
+                trusted = False
+            if not (trusted and request.headers.getlist('x-forwarded-proto') == ['https']):
                 return JSONResponse({'detail': 'HTTPS required'}, status_code=403)
-        if external_hostname and request.headers.get('host') != external_hostname:
+        # edge_tls_only intentionally never reads scheme/XFP/XFF/peer to infer TLS:
+        # it is valid only behind Render's trusted public HTTPS ingress.
+        if external_hostname and request.headers.getlist('host') != [external_hostname]:
             return JSONResponse({'detail': 'host denied'}, status_code=403)
-        # Do not derive identity from X-Forwarded-For or unverified device IDs.
-        # Global cap also prevents an attacker evading per-peer limits via headers.
+        # Unauthenticated traffic has a bounded global budget. Strict mode also
+        # keeps the historical peer budget. Edge mode does NOT identify users by
+        # Render's shared/loopback peer, nor by spoofable X-Forwarded-For.
         now = monotonic()
+        global_limit = (rate_limit_per_minute if transport_mode == 'edge_tls_only'
+                        else rate_limit_per_minute * 4)
+        keys = [('global', global_limit)]
+        if transport_mode == 'strict_https':
+            keys.append((f'peer:{peer}', rate_limit_per_minute))
         with attempt_lock:
-            for key, limit in (('global', rate_limit_per_minute * 4),
-                               (f'peer:{peer}', rate_limit_per_minute)):
+            for key, limit in keys:
                 recent = attempts[key]
                 while recent and recent[0] <= now - 60:
                     recent.popleft()
                 if len(recent) >= limit:
                     return JSONResponse({'detail': 'rate limited'}, status_code=429,
                                         headers={'Retry-After': '60'})
-            attempts['global'].append(now)
-            attempts[f'peer:{peer}'].append(now)
+            for key, _ in keys:
+                attempts[key].append(now)
             if len(attempts) > 2048:
                 for key in list(attempts):
                     if not attempts[key] or attempts[key][-1] <= now - 60:
                         attempts.pop(key, None)
-        origin = request.headers.get('origin')
-        if origin and origin not in allowed_origins:
+        origins = request.headers.getlist('origin')
+        if len(origins) > 1 or (origins and origins[0] not in allowed_origins):
             return JSONResponse({'detail': 'origin denied'}, status_code=403)
         declared_length = request.headers.get('content-length', '')
         if declared_length.isdecimal() and int(declared_length) > 65536:
@@ -104,17 +118,54 @@ def create_app(service: MuseAuthorizationService, devices: DeviceVerifier,
         request._body = bytes(raw)
         return await call_next(request)
 
+    def authenticated_limit(request: Request, category: str, identity: str) -> None:
+        # Only call after Supabase verified a JWT or DeviceVerifier verified HMAC,
+        # timestamp, persistent nonce and current device gate. Raw headers are
+        # never rate-limit identities. Every attempt still counts against the
+        # global budget, including over-quota valid credentials: otherwise one
+        # valid JWT/device key could force unbounded Auth/DB work before 429.
+        now = monotonic()
+        with attempt_lock:
+            recent = attempts[f'{category}:{identity}']
+            while recent and recent[0] <= now - 60:
+                recent.popleft()
+            identity_limit = (max(1, rate_limit_per_minute // 4)
+                              if transport_mode == 'edge_tls_only' else rate_limit_per_minute)
+            if len(recent) >= identity_limit:
+                raise HTTPException(429, 'rate limited', headers={'Retry-After': '60'})
+            recent.append(now)
+
+    def authenticated_user(request: Request, jwt: str) -> None:
+        try:
+            identity = service.authenticate_user(jwt)
+        except AuthorizationDenied:
+            raise HTTPException(403, 'user authentication required') from None
+        except Exception:
+            raise HTTPException(503, 'user authentication unavailable') from None
+        authenticated_limit(request, 'user', str(identity))
+
     @app.get('/healthz', include_in_schema=False)
     def healthz():
         return {'status': 'ok'}
 
-    def user_token(authorization: str | None) -> str:
-        if not authorization or not authorization.startswith('Bearer ') or len(authorization) <= 7:
+    def user_token(request: Request) -> str:
+        authorization = request.headers.getlist('authorization')
+        if (len(authorization) != 1 or not authorization[0].startswith('Bearer ')
+            or len(authorization[0]) <= 7):
             raise HTTPException(401, 'user authentication required')
-        return authorization[7:]
+        # The browser's exact Origin is a request-boundary check, not a user
+        # credential: the Bearer JWT is still verified by Supabase Auth.
+        origins = request.headers.getlist('origin')
+        if len(origins) != 1 or origins[0] not in allowed_origins:
+            raise HTTPException(403, 'origin denied')
+        return authorization[0][7:]
 
     async def verify_device(request: Request) -> tuple[str, bytes]:
-        device_id = request.headers.get('X-Device-Id', '')
+        names = ('X-Device-Id', 'X-Device-Timestamp', 'X-Device-Nonce', 'X-Device-Signature')
+        values = [request.headers.getlist(name) for name in names]
+        if any(len(parts) != 1 or not parts[0] for parts in values):
+            raise HTTPException(403, 'device authentication denied')
+        device_id, timestamp, nonce, signature = (parts[0] for parts in values)
         raw = bytearray()
         async for chunk in request.stream():
             if len(raw) + len(chunk) > 65536:
@@ -123,19 +174,18 @@ def create_app(service: MuseAuthorizationService, devices: DeviceVerifier,
         body = bytes(raw)
         try:
             await run_in_threadpool(devices.verify, device_id,
-                request.headers.get('X-Device-Timestamp', ''),
-                request.headers.get('X-Device-Nonce', ''),
-                request.headers.get('X-Device-Signature', ''),
-                request.method, request.url.path, body)
+                timestamp, nonce, signature, request.method, request.url.path, body)
         except (DeviceDenied, ValueError):
             raise HTTPException(403, 'device authentication denied') from None
         except Exception:
             raise HTTPException(503, 'device authentication unavailable') from None
+        authenticated_limit(request, 'device', device_id)
         return device_id, body
 
     @app.post('/v1/meal-analysis/grants', status_code=201)
-    def issue(body: GrantRequest, authorization: str | None = Header(default=None)):
-        token = user_token(authorization)
+    def issue(body: GrantRequest, request: Request):
+        token = user_token(request)
+        authenticated_user(request, token)
         try:
             job_id = service.issue(token, body.meal_id, body.device_id, body.action)
             # Never lose an already-activated job ID when the follow-up status fetch
@@ -152,8 +202,9 @@ def create_app(service: MuseAuthorizationService, devices: DeviceVerifier,
             raise HTTPException(503, 'analysis authorization unavailable') from None
 
     @app.delete('/v1/meal-analysis/grants/{job_id}')
-    def revoke(job_id: UUID, authorization: str | None = Header(default=None)):
-        token = user_token(authorization)
+    def revoke(job_id: UUID, request: Request):
+        token = user_token(request)
+        authenticated_user(request, token)
         try:
             revoked = service.revoke(token, job_id)
             status = service.status(token, job_id)
@@ -164,8 +215,9 @@ def create_app(service: MuseAuthorizationService, devices: DeviceVerifier,
             raise HTTPException(503, 'analysis authorization unavailable') from None
 
     @app.get('/v1/meal-analysis/grants/{job_id}')
-    def status(job_id: UUID, authorization: str | None = Header(default=None)):
-        token = user_token(authorization)
+    def status(job_id: UUID, request: Request):
+        token = user_token(request)
+        authenticated_user(request, token)
         try:
             return service.status(token, job_id)
         except AuthorizationDenied:

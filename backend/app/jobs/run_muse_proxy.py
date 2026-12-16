@@ -7,6 +7,7 @@ secrets. This module intentionally never reads backend SUPABASE_SECRET_KEY.
 import base64
 import json
 import os
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 import uvicorn
@@ -25,20 +26,38 @@ def build_app_from_environment():
             raise RuntimeError(f'{name} must be provided by the proxy secret manager')
         return value
 
-    render_mode = bool(os.environ.get('RENDER'))
+    transport_mode = os.environ.get('MUSE_TRANSPORT_MODE', 'strict_https').strip()
+    if transport_mode not in {'strict_https', 'edge_tls_only'}:
+        raise RuntimeError('unknown MUSE_TRANSPORT_MODE')
+    render_mode = os.environ.get('RENDER') == 'true'
+    if transport_mode == 'edge_tls_only':
+        if not render_mode:
+            raise RuntimeError('edge_tls_only requires Render runtime')
+        if os.environ.get('MUSE_DEPLOYMENT_ENV') != 'development':
+            raise RuntimeError('edge_tls_only requires explicit Development environment')
+        if 'MUSE_TRUSTED_PROXY_CIDRS' in os.environ:
+            raise RuntimeError('edge_tls_only must not configure trusted proxy CIDRs')
+        if not os.environ.get('PORT', '').strip():
+            raise RuntimeError('edge_tls_only requires Render PORT')
+        render_port()  # Validate before reading business secrets or opening DB.
     supabase_url = required('SUPABASE_URL')
     if render_mode and supabase_url.rstrip('/') != 'https://jtkhpekamdwmodekufov.supabase.co':
         raise RuntimeError('Render proxy is Development-only')
     origins = set(filter(None, (part.strip() for part in required('MUSE_AUTH_ALLOWED_ORIGINS').split(','))))
+    if not origins:
+        raise RuntimeError('explicit exact HTTPS PWA origins required')
     for origin in origins:
         target = urlsplit(origin)
         if (target.scheme != 'https' or not target.hostname or target.username or target.password
-            or target.path not in ('', '/') or target.query or target.fragment):
+            or target.path not in (('',) if transport_mode == 'edge_tls_only' else ('', '/'))
+            or target.query or target.fragment
+            or (transport_mode == 'edge_tls_only' and target.port)):
             raise RuntimeError('explicit exact HTTPS PWA origins required')
     if render_mode:
-        cidrs = tuple(filter(None, (part.strip() for part in required('MUSE_TRUSTED_PROXY_CIDRS').split(','))))
+        cidrs = (() if transport_mode == 'edge_tls_only' else tuple(filter(None,
+            (part.strip() for part in required('MUSE_TRUSTED_PROXY_CIDRS').split(',')))))
         public_host = required('RENDER_EXTERNAL_HOSTNAME')
-        if not public_host.endswith('.onrender.com') or '/' in public_host or ':' in public_host:
+        if not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.onrender\.com', public_host):
             raise RuntimeError('Render hostname must be an exact onrender.com host')
         dsn = required('MUSE_PROXY_DATABASE_DSN')
         params = conninfo_to_dict(dsn)
@@ -70,7 +89,7 @@ def build_app_from_environment():
     service = MuseAuthorizationService(store, deriver, set(keys))
     verifier = DeviceVerifier(keys, store,
         disabled=set(filter(None, (part.strip() for part in os.environ.get('MUSE_DISABLED_DEVICES', '').split(',')))))
-    return create_app(service, verifier, origins, require_https=True,
+    return create_app(service, verifier, origins, transport_mode=transport_mode,
                       trusted_proxy_cidrs=cidrs, external_hostname=public_host)
 
 

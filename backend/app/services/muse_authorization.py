@@ -64,6 +64,7 @@ class MealCandidate(BaseModel):
 
 
 class JobStore(Protocol):
+    def authenticate_user(self, jwt: str) -> UUID: ...
     def issue(self, jwt: str, grant_id: UUID, meal_id: UUID, device_id: str,
               ticket_hash: bytes) -> UUID: ...
     def revoke(self, jwt: str, job_id: UUID) -> bool: ...
@@ -139,6 +140,9 @@ class MuseAuthorizationService:
         self.store = store
         self.tickets = ticket_deriver
         self.allowed_devices = allowed_devices
+
+    def authenticate_user(self, user_jwt: str) -> UUID:
+        return self.store.authenticate_user(user_jwt)
 
     def issue(self, user_jwt: str, meal_id: UUID, device_id: str,
               action: str = ACTION) -> UUID:

@@ -94,6 +94,9 @@ class PostgresJobStore:
                     raise AuthorizationDenied('device authentication denied')
             return connection.execute(sql, values).fetchone()[0]
 
+    def authenticate_user(self, jwt: str) -> UUID:
+        return self._users.verify_user(jwt)
+
     def issue(self, jwt: str, grant_id: UUID, meal_id: UUID, device_id: str,
               ticket_hash: bytes) -> UUID:
         self._users.verify_user(jwt)

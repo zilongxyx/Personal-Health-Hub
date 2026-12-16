@@ -1,6 +1,6 @@
-# Render Development ingress 隔离诊断方案（未部署）
+# Render Development ingress 隔离诊断方案（诊断模式运行中）
 
-> 用户已完成 Render Web Service 基础配置，**尚未点击 Deploy**。此模式独立于授权代理：不加载 Supabase/PG/HMAC/Ticket/设备密钥，不调用数据库，不启用 Muse 设备，不处理餐食/照片/AI，也不修改任何 Migration。开始真实诊断前须由用户审核并推送本轮代码；**只有包含诊断代码的远程 commit 才能供 Render 构建，单纯本地文件不会自动部署**。
+> 用户已报告完成 Render Development 隔离诊断模式的三次真实外网请求；实测观测与平台证据缺口见 [诊断测试报告](MUSE_RENDER_INGRESS_DIAGNOSTIC_TEST_REPORT.md)。继续保持诊断模式，不切换正式业务入口。此模式独立于授权代理：不加载 Supabase/PG/HMAC/Ticket/设备密钥，不调用数据库，不启用 Muse 设备，不处理餐食/照片/AI，也不修改任何 Migration。诊断分支已推送；**当前应用层观测不能代替 Render 平台保证或授权代理部署许可**。
 
 ## 启动隔离与配置
 
@@ -12,7 +12,7 @@
 
 ## 在真实 Render 服务上的验收顺序
 
-1. 在 GitHub 能看到**包含本轮诊断代码**的分支并经用户确认后，再由用户检查 Render 仍为 Development、Start Command 确实为独立诊断命令、无业务 Secret，之后点击 Deploy。推送分支只让 Render 能读取构建源码，**不会自动证明已部署或完成真实 ingress 验收**。
+1. 用户已报告完成三次外网诊断请求；请留存部署版本与时间，并由用户核对当前 Render 仍为 Development、Start Command 确实为独立诊断命令、无业务 Secret。三次应用观测及尚缺的 Render 平台证据见 [诊断测试报告](MUSE_RENDER_INGRESS_DIAGNOSTIC_TEST_REPORT.md)；**不要切换业务部署**。
 2. 核对实际 `https://<服务>.onrender.com/healthz` 的证书由受信 CA 签发，固定 HTTP 200 JSON；`/v1/device/jobs/next` 和 `/v1/meal-analysis/grants` 都是 404；无 token 请求诊断路径 403；错误 Host/带 body 请求拒绝。
 3. 在操作者的受控终端通过环境变量安全注入 `MUSE_INGRESS_DIAGNOSTIC_URL`（精确 HTTPS onrender.com Origin）和临时 `MUSE_INGRESS_DIAGNOSTIC_TOKEN`，执行 `python -m app.jobs.verify_render_ingress_diagnostic`。它不跟随重定向、不继承本机 HTTP_PROXY，不打印 token，依次发送 baseline、客户端伪造 `X-Forwarded-Proto: http`、伪造 `X-Forwarded-Proto: https,http`，同时伪造 XFF 标记，比较实际返回的 peer/Host/XFP 分类。
 4. **通过条件**：三次真实 Render HTTPS 请求都观测到 `xfp_present=true`、`xfp_count=1`、`xfp_class=https`，实际 peer 为 IP 且不被伪造 XFF 改写；还需结合 Render 平台侧配置/日志确认该头确由 ingress 覆盖、日志仅有安全元数据。仅凭三次应用响应**不能证明是哪一层改写了头**。若任一请求返回 `http`、`other`、缺失、多值或内容无法解释，判失败，不能信该转发头、不能配置业务可信代理。请求间 peer 可因边缘负载均衡变化，需记录多轮且由平台验证实际 ingress 对端来源和稳定性；单次成功**不证明**可信 peer IP 长期固定，也不证明客户端非 TLS 明文无法到达边缘。

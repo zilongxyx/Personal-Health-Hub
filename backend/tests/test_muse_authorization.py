@@ -33,6 +33,12 @@ class MockJobStore:
         self.disabled = set()
         self.official_meals = self.meals.copy()
 
+    def authenticate_user(self, jwt):
+        identity = self.users.get(jwt)
+        if identity is None:
+            raise AuthorizationDenied('synthetic JWT invalid')
+        return identity
+
     def device_enabled(self, device_id):
         return device_id not in self.disabled
 
@@ -120,7 +126,7 @@ def setup():
     service = MuseAuthorizationService(repo, deriver, {'muse-vm-dev', 'muse-other'})
     verifier = DeviceVerifier({'muse-vm-dev': DEVICE_A, 'muse-other': DEVICE_B}, repo,
                               clock=lambda: repo.clock)
-    app = create_app(service, verifier, {'https://pwa.example.test'}, require_https=True)
+    app = create_app(service, verifier, {'https://pwa.example.test'}, transport_mode='strict_https')
     return repo, service, TestClient(app, base_url='https://proxy.example.test')
 
 
@@ -154,9 +160,9 @@ def test_two_user_consent_and_no_ticket_jwt_or_secret_in_responses():
         assert 'ticket' not in result.text.lower()
         assert 'a-jwt' not in result.text and 'secret' not in result.text
         assert client.get(f'/v1/meal-analysis/grants/{job_id}',
-            headers={'Authorization': 'Bearer b-jwt'}).status_code == 404
+            headers={'Authorization': 'Bearer b-jwt', 'Origin': 'https://pwa.example.test'}).status_code == 404
         assert client.get(f'/v1/meal-analysis/grants/{job_id}',
-            headers={'Authorization': 'Bearer a-jwt'}).json()['status'] == 'issued'
+            headers={'Authorization': 'Bearer a-jwt', 'Origin': 'https://pwa.example.test'}).json()['status'] == 'issued'
         assert not client.get('/v1/device/jobs/next').is_success
         assert client.get('/v1/meal-analysis/grants/' + job_id).status_code == 401
         assert client.post('/v1/meal-analysis/grants', json={'meal_id': str(MEAL_A),
@@ -196,7 +202,7 @@ def test_device_signed_poll_claim_once_and_unconfirmed_candidate_only():
         assert signed_request(client, repo, 'POST', result_path,
             body={'execute_id': execute_id, 'candidate': candidate}).status_code == 403
         status = client.get(f'/v1/meal-analysis/grants/{job_id}',
-            headers={'Authorization': 'Bearer a-jwt'}).json()
+            headers={'Authorization': 'Bearer a-jwt', 'Origin': 'https://pwa.example.test'}).json()
         assert status['candidate']['foods'][0]['food_name'] == 'synthetic oats'
         assert repo.official_meals == {MEAL_A: A, MEAL_B: B}
     finally:
@@ -223,16 +229,16 @@ def test_revoke_blocks_claim_result_and_device_replay():
         job_id = issue(client).json()['job_id']
         claim_path = f'/v1/device/jobs/{job_id}/claim'
         assert client.delete('/v1/meal-analysis/grants/' + job_id,
-            headers={'Authorization': 'Bearer b-jwt'}).status_code == 403
+            headers={'Authorization': 'Bearer b-jwt', 'Origin': 'https://pwa.example.test'}).status_code == 403
         assert client.delete('/v1/meal-analysis/grants/' + job_id,
-            headers={'Authorization': 'Bearer a-jwt'}).json()['revoked'] is True
+            headers={'Authorization': 'Bearer a-jwt', 'Origin': 'https://pwa.example.test'}).json()['revoked'] is True
         assert signed_request(client, repo, 'POST', claim_path).status_code == 403
         second_id = issue(client).json()['job_id']
         claimed = signed_request(client, repo, 'POST', f'/v1/device/jobs/{second_id}/claim')
         assert claimed.status_code == 200
         exec_id = claimed.json()['execute_id']
         assert client.delete('/v1/meal-analysis/grants/' + second_id,
-            headers={'Authorization': 'Bearer a-jwt'}).json()['revoked'] is True
+            headers={'Authorization': 'Bearer a-jwt', 'Origin': 'https://pwa.example.test'}).json()['revoked'] is True
         assert signed_request(client, repo, 'GET',
             f'/v1/device/jobs/{second_id}/executions/{exec_id}/access').status_code == 403
         body = {'execute_id': exec_id, 'candidate': {'foods': [

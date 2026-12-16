@@ -1,21 +1,23 @@
 # Muse 授权代理 Render Free Development 部署准备
 
-> 仅 Development，非生产，不传照片、不运行模型、不打开 Muse VM 入站。本分支只提供**部署适配**；用户已完成 Render Web Service 基础配置但尚未点击 Deploy；本仓库尚无该服务的真实 onrender.com URL、Session Pooler Host 或长期 LOGIN。不得把本机直连 PostgreSQL 与本机自签 HTTPS 测试当作 Render 实测。
+> 仅 Development，非生产，不传照片、不运行模型、不打开 Muse VM 入站。本分支只提供**部署适配**；用户报告 Render Development 已部署独立 ingress 诊断模式并回传三次真实外网观测；本仓库仍无经平台证明的可信代理来源、Session Pooler Host 或长期 LOGIN。不得把本机直连 PostgreSQL 与本机自签 HTTPS 测试当作 Render 实测。
 
 ## 独立 ingress 诊断模式
 
-首次点击 Deploy **前**请先按 [Render ingress 诊断方案](MUSE_RENDER_INGRESS_DIAGNOSTIC.md) 切换为独立无业务 Start Command，仅提供独立临时诊断 token；不得配置 Supabase、数据库、Ticket 或 Muse 设备密钥。该服务诊断通过不代表授权代理已就绪；恢复业务命令须另行通过真实 Session Pooler 和安全验收。
+当前应按 [Render ingress 诊断方案](MUSE_RENDER_INGRESS_DIAGNOSTIC.md) **保持独立无业务 Start Command** 与独立临时诊断 token；不得配置 Supabase、数据库、Ticket 或 Muse 设备密钥。三次应用观测及未验平台事实见 [诊断测试报告](MUSE_RENDER_INGRESS_DIAGNOSTIC_TEST_REPORT.md)。诊断观测不代表授权代理已就绪；恢复业务命令须另行通过 Render 平台保证、真实 Session Pooler 和安全验收。
 
 ## Render Web Service
 
-Render 连接此分支后选择 **Python Web Service**；Root Directory `backend`，Build Command `pip install -r requirements-stage3.txt`，Start Command `python -m app.jobs.run_muse_proxy`，Health Check Path `/healthz`，Region Oregon（如可选），Instance Free。Render 文档 [Web Services](https://render.com/docs/web-services) 要求在 `0.0.0.0` 绑定 `$PORT`；入口改为读取 PORT 并校验端口。公网 TLS 由 Render onrender.com ingress 终止，容器**不持 TLS 私钥**，服务不暴露通用 DB、PostgREST 或 Storage API。
+**以下仅为将来正式 Development 授权代理的配置草案，不是当前诊断服务命令，未经另行验收不得执行：**Render Python Web Service；Root Directory `backend`，Build Command `pip install -r requirements-stage3.txt`，业务 Start Command `python -m app.jobs.run_muse_proxy`，Health Check Path `/healthz`，Region Oregon（如可选），Instance Free。Render 文档 [Web Services](https://render.com/docs/web-services) 要求在 `0.0.0.0` 绑定 `$PORT`；入口改为读取 PORT 并校验端口。公网 TLS 由 Render onrender.com ingress 终止，容器**不持 TLS 私钥**，服务不暴露通用 DB、PostgREST 或 Storage API。
 
-**关键上线前置：** Render Free Web Service 会有平台代理到容器的 HTTP 对端；不能设 `forwarded_allow_ips='*'` 或将任何客户端 `X-Forwarded-Proto` 当作 TLS 证明。当前实现关闭 Uvicorn 自动代理头，用 `MUSE_TRUSTED_PROXY_CIDRS` 显式配置**经平台实际验证的容器连接对端 /32 或 /128 IP**；只在该 peer 且唯一 `X-Forwarded-Proto: https`、Host 等于实际 `RENDER_EXTERNAL_HOSTNAME` 时接受内部 HTTP 业务请求。没有可核验对端来源或无法证明 Render 清洗/覆盖客户端 X-Forwarded-Proto 时，**保持代理未启用，不要提交密钥或让 Web Service 接流量**。本地测试不能证明 Render 网关真的清洗头。部署后要从受控平台观测/安全测试核准 ingress 对端，禁止以广泛内网 CIDR 代替；源地址变化导致业务拒绝时先检查平台，不要改成 `*`。`/healthz` 是无配置的公开 liveness `{ "status": "ok" }`，不查 DB 且只放过自身路径。Render Free 休眠后需在实际 URL 冷启动、再次请求并观察响应与隔离状态，**尚未验证**。
+**关键上线前置：** Render Free 公网 HTTPS 终止后向容器转发内部 HTTP。新 `MUSE_TRANSPORT_MODE=edge_tls_only` 是个人使用场景的**显式 Render Development 专用选择**：不信 XFP/XFF/peer/scheme 推断原始协议，**禁止设置 `MUSE_TRUSTED_PROXY_CIDRS`**；仍校验精确 Host、PWA Origin、JWT/HMAC/票据与数据库权限。运营方接受 Render 内部网络可信且不防内部同网直接连接的残余风险；本地 TestClient 无法证明公网 HTTP/私网拓扑。旧 `strict_https` 保留经实际核实的精确 ingress peer /32 或 /128 + 单个 XFP=https 的拒绝式守卫，不能设 `forwarded_allow_ips='*'`、`MUSE_TRUSTED_PROXY_CIDRS=*` 或宽泛网段。两种模式与风险见 [实现文档](MUSE_EDGE_TLS_ONLY_IMPLEMENTATION.md)。当前诊断 Start Command 不变，**本轮不部署业务**。`/healthz` 为公开 liveness，不代表 DB ready；Render Free 休眠恢复尚未在业务服务验证。
 
 ## Secret Files 和变量（仅名称，不含真实值）
 
 | 变量 | 来源/约束 |
 | --- | --- |
+| `MUSE_TRANSPORT_MODE` | `edge_tls_only` 仅 Render Development 显式启用；缺省 `strict_https`，未知值拒绝。当前诊断服务**不要配置业务变量**。 |
+| `MUSE_DEPLOYMENT_ENV` | edge 模式必须精确 `development`，并要求平台 `RENDER=true`。 |
 | `SUPABASE_URL` | `https://jtkhpekamdwmodekufov.supabase.co`，Render 模式精确 Dev URL。 |
 | `MUSE_AUTH_PUBLISHABLE_KEY` | Dev 项目公开 publishable key，不是 service-role。 |
 | `MUSE_PROXY_DATABASE_DSN` | Render Secret Environment：从 Dashboard → Connect → **Shared Pooler Session Mode** 原样取得 Host，端口 `5432`，数据库 `postgres`，用户名 `muse_analysis_dev_login.jtkhpekamdwmodekufov`，`sslmode=verify-full sslrootcert=/etc/secrets/prod-ca-2021.crt`，密码只由用户安全配置。不能用直连 IPv6 host/Transaction Pooler 6543/postgres/superuser/service_role。 |
@@ -24,9 +26,9 @@ Render 连接此分支后选择 **Python Web Service**；Root Directory `backend
 | `MUSE_DEVICE_KEYS_JSON` | 设备 ID→独立随机 ≥32 字节 base64 HMAC key 的 JSON，Render Secret Environment；Muse VM 只拿自身 key。 |
 | `MUSE_AUTH_ALLOWED_ORIGINS` | 精确 HTTPS PWA Origin，不能含路径/账号/查询/通配符。 |
 | `MUSE_DISABLED_DEVICES` | 可选静态应急禁用名单；数据库 `analysis_device_controls` 提供动态立即禁用。 |
-| `MUSE_TRUSTED_PROXY_CIDRS` | 平台实际证明的 ingress peer IP /32、/128，非公开客户端 IP/XFF；未配置或宽泛网段 fail closed。 |
+| `MUSE_TRUSTED_PROXY_CIDRS` | **edge_tls_only 模式严禁出现此变量**；仅旧 strict_https Render 模式可使用平台证实的实际 peer /32、/128，非公开客户端 IP/XFF。 |
 | `RENDER_EXTERNAL_HOSTNAME` | Render 实际分配的 `*.onrender.com` host；平台提供，须核对实际请求。 |
-| `PORT` | Render 平台端口，缺省 10000，仅 1–65535。 |
+| `PORT` | edge 模式必须由 Render 明确提供，仅 1–65535；旧 strict 模式本地缺省 10000。 |
 
 不提交 `.env`、`.crt`、数据库密码、HMAC key、私钥、带密钥的 render.yaml。Git 已忽略 `*.crt`；测试机原有 CA 文件仍需在正式部署前从仓库工作区移到受保护位置。用户应通过 Render Secret Files 上传 CA、通过 Secret Environment 设置其余私密值。客户端 `VITE_MUSE_AUTH_API_URL` 经代码校验只能是该服务公开 `https://<服务>.onrender.com` Origin（无自定义端口/路径/密钥）；无值时默认禁用授权。Muse VM 只能 HTTPS 出站访问代理，不持 JWT/DB DSN/ticket，绝不开放公网入站。
 
