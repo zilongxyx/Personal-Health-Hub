@@ -11,6 +11,7 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 import uvicorn
+import psycopg
 from psycopg.conninfo import conninfo_to_dict
 from app.api.muse_auth_api import create_app
 from app.services.muse_authorization import (
@@ -60,7 +61,11 @@ def build_app_from_environment():
         if not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.onrender\.com', public_host):
             raise RuntimeError('Render hostname must be an exact onrender.com host')
         dsn = required('MUSE_PROXY_DATABASE_DSN')
-        params = conninfo_to_dict(dsn)
+        try:
+            params = conninfo_to_dict(dsn)
+        except Exception:
+            # libpq parse errors can echo a malformed credential-bearing DSN.
+            raise RuntimeError('invalid Development Session Pooler DSN (details suppressed)') from None
         ca_path = required('MUSE_PROXY_DB_CA_PATH')
         if (params.get('host', '').endswith('.pooler.supabase.com') is False
             or params.get('port') != '5432' or params.get('dbname') != 'postgres'
@@ -82,15 +87,57 @@ def build_app_from_environment():
     keys = {device_id: base64.b64decode(encoded, validate=True)
             for device_id, encoded in raw_keys.items()}
     store = PostgresJobStore(user_client, dsn, deriver)
-    # Fail closed before binding a listener if TLS, role membership or the durable
-    # device gate is unavailable. False means intentionally disabled, not failure.
-    for device_id in keys:
-        store.device_enabled(device_id)
+    # One-time Render Development startup probe: actual verify-full connection,
+    # explicit transaction-scoped role change and rollback, plus disabled gate.
+    # Do not print driver errors: connection failures can contain private DSN data.
+    if render_mode and transport_mode == 'edge_tls_only':
+        verify_development_startup(dsn, store, keys)
+    else:
+        for device_id in keys:
+            store.device_enabled(device_id)
     service = MuseAuthorizationService(store, deriver, set(keys))
     verifier = DeviceVerifier(keys, store,
         disabled=set(filter(None, (part.strip() for part in os.environ.get('MUSE_DISABLED_DEVICES', '').split(',')))))
     return create_app(service, verifier, origins, transport_mode=transport_mode,
                       trusted_proxy_cidrs=cidrs, external_hostname=public_host)
+
+
+def verify_development_startup(dsn: str, store: PostgresJobStore, keys: dict) -> None:
+    """Fail closed before binding; SELECT/SET LOCAL/ROLLBACK only, no live jobs.
+
+    The client-to-Pooler TLS peer and hostname are checked by libpq verify-full.
+    pg_stat_ssl describes the Pooler-to-Postgres leg and cannot prove that peer.
+    """
+    try:
+        with psycopg.connect(dsn, connect_timeout=10) as connection:
+            version, session, current = connection.execute(
+                'select current_setting(%s)::integer, session_user, current_user',
+                ('server_version_num',)).fetchone()
+            if (version < 160000 or session != 'muse_analysis_dev_login'
+                or current != session):
+                raise RuntimeError('Development PostgreSQL version or login rejected')
+            # A prior SELECT opened this transaction; SET LOCAL must not escape it.
+            connection.execute('set local role muse_analysis_proxy')
+            after = connection.execute(
+                """select session_user, current_user,
+                   has_function_privilege(current_user,
+                     'public.muse_analysis_device_enabled(text)','EXECUTE'),
+                   has_table_privilege(current_user,'public.analysis_grants','SELECT')""").fetchone()
+            if after != (session, 'muse_analysis_proxy', True, False):
+                raise RuntimeError('Development transaction role or ACL rejected')
+            connection.rollback()
+            if connection.execute('select session_user,current_user').fetchone() != (session, session):
+                raise RuntimeError('Development transaction role did not reset')
+            connection.rollback()
+        # Existing adapter independently checks actual membership and effective ACL
+        # on a fresh Pooler connection. An enabled device blocks this deployment.
+        for device_id in keys:
+            if store.device_enabled(device_id):
+                raise RuntimeError('Development device gate must remain disabled')
+    except Exception:
+        # Do not chain connection/driver errors: they can include DSN credentials.
+        raise RuntimeError('Development Session Pooler startup self-check failed (details suppressed)') from None
+    print('PASS: Development Pooler TLS, login, role rollback, ACL and disabled gate')
 
 
 # Configure a trusted HTTPS reverse proxy / ASGI ingress before using this app.

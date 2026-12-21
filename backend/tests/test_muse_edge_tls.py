@@ -50,7 +50,111 @@ def render_env(monkeypatch):
         'MUSE_TICKET_SECRET_B64':base64.b64encode(TICKET_KEY).decode(),
         'MUSE_DEVICE_KEYS_JSON':json.dumps({'muse-vm-dev':base64.b64encode(DEVICE_A).decode()})}
     for key, value in config.items(): monkeypatch.setenv(key,value)
+    monkeypatch.setattr(run_muse_proxy, 'verify_development_startup', lambda *args: None)
     return config
+
+
+def test_development_startup_checks_transaction_rollback_and_disabled_gate(monkeypatch, capsys):
+    class FakeConnection:
+        def __init__(self):
+            self.role = 'muse_analysis_dev_login'
+            self.rollbacks = 0
+            self.statements = []
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def execute(self, sql, params=None):
+            self.statements.append((sql, params))
+            if sql == 'set local role muse_analysis_proxy':
+                self.role = 'muse_analysis_proxy'
+            return self
+        def fetchone(self):
+            sql = self.statements[-1][0]
+            if 'server_version_num' in str(self.statements[-1][1]):
+                return (160000, 'muse_analysis_dev_login', self.role)
+            if 'has_function_privilege' in sql:
+                return ('muse_analysis_dev_login', self.role, True, False)
+            return ('muse_analysis_dev_login', self.role)
+        def rollback(self):
+            self.rollbacks += 1
+            self.role = 'muse_analysis_dev_login'
+    connection = FakeConnection()
+    calls = []
+    def connect(dsn, connect_timeout):
+        calls.append((dsn, connect_timeout))
+        return connection
+    monkeypatch.setattr(run_muse_proxy.psycopg, 'connect', connect)
+    class Disabled:
+        def device_enabled(self, device_id):
+            calls.append(device_id)
+            return False
+    run_muse_proxy.verify_development_startup('synthetic-secret', Disabled(), {'muse-vm-dev': b'key'})
+    assert connection.rollbacks == 2
+    assert connection.statements[0][1] == ('server_version_num',)
+    assert connection.statements[1][0] == 'set local role muse_analysis_proxy'
+    assert calls == [('synthetic-secret', 10), 'muse-vm-dev']
+    assert 'synthetic-secret' not in capsys.readouterr().out
+
+
+def test_invalid_pooler_dsn_is_redacted_before_connect(monkeypatch):
+    render_env(monkeypatch)
+    monkeypatch.setenv('MUSE_PROXY_DATABASE_DSN', 'postgresql://private-token:private-secret@bad host')
+    with pytest.raises(RuntimeError, match='details suppressed') as error:
+        run_muse_proxy.build_app_from_environment()
+    assert 'private-secret' not in str(error.value)
+    assert error.value.__cause__ is None
+
+
+def test_development_startup_fails_closed_and_redacts_connection_error(monkeypatch):
+    def broken(*args, **kwargs):
+        raise RuntimeError('private-dsn')
+    monkeypatch.setattr(run_muse_proxy.psycopg, 'connect', broken)
+    with pytest.raises(RuntimeError, match='details suppressed') as error:
+        run_muse_proxy.verify_development_startup('private-dsn', None, {'muse-vm-dev': b'key'})
+    assert 'private-dsn' not in str(error.value)
+    assert error.value.__cause__ is None
+
+
+@pytest.mark.parametrize('version,login,rolled_back', [
+    (150000, 'muse_analysis_dev_login', True),
+    (160000, 'wrong_login', True),
+    (160000, 'muse_analysis_dev_login', False),
+])
+def test_development_startup_rejects_version_login_or_role_leak(monkeypatch, version, login, rolled_back):
+    class Connection:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def execute(self, sql, params=None):
+            self.sql = sql
+            return self
+        def fetchone(self):
+            if 'server_version_num' in self.sql:
+                return (version, login, login)
+            if 'has_function_privilege' in self.sql:
+                return (login, 'muse_analysis_proxy', True, False)
+            return (login, login if rolled_back else 'muse_analysis_proxy')
+        def rollback(self): pass
+    monkeypatch.setattr(run_muse_proxy.psycopg, 'connect', lambda *a, **k: Connection())
+    with pytest.raises(RuntimeError, match='self-check failed'):
+        run_muse_proxy.verify_development_startup('synthetic', None, {'muse-vm-dev': b'key'})
+
+
+def test_development_startup_refuses_enabled_gate(monkeypatch):
+    class Disabled:
+        def device_enabled(self, device_id): return True
+    class Connection:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def execute(self, sql, params=None):
+            self.sql = sql
+            return self
+        def fetchone(self):
+            if 'server_version_num' in self.sql: return (160000, 'muse_analysis_dev_login', 'muse_analysis_dev_login')
+            if 'has_function_privilege' in self.sql: return ('muse_analysis_dev_login', 'muse_analysis_proxy', True, False)
+            return ('muse_analysis_dev_login', 'muse_analysis_dev_login')
+        def rollback(self): pass
+    monkeypatch.setattr(run_muse_proxy.psycopg, 'connect', lambda *a, **k: Connection())
+    with pytest.raises(RuntimeError, match='self-check failed'):
+        run_muse_proxy.verify_development_startup('synthetic', Disabled(), {'muse-vm-dev': b'key'})
 
 
 def test_edge_start_requires_render_dev_host_port_origin_and_rejects_wildcard(monkeypatch):
