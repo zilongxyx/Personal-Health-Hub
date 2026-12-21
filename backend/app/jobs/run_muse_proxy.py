@@ -87,11 +87,16 @@ def build_app_from_environment():
     keys = {device_id: base64.b64decode(encoded, validate=True)
             for device_id, encoded in raw_keys.items()}
     store = PostgresJobStore(user_client, dsn, deriver)
-    # One-time Render Development startup probe: actual verify-full connection,
-    # explicit transaction-scoped role change and rollback, plus disabled gate.
-    # Do not print driver errors: connection failures can contain private DSN data.
+    # Render Development startup probe: verify-full connection, transaction role
+    # rollback and device gate. Explicit operator opt-in is required before an
+    # enabled test device may survive a Render Free cold start or redeployment.
+    # Never print driver errors: they can contain private DSN data.
+    device_test_mode = os.environ.get('MUSE_DEV_DEVICE_TEST_MODE', '')
+    if device_test_mode not in {'', 'allow_enabled'}:
+        raise RuntimeError('unknown Development device test mode')
     if render_mode and transport_mode == 'edge_tls_only':
-        verify_development_startup(dsn, store, keys)
+        verify_development_startup(dsn, store, keys,
+                                   allow_enabled=device_test_mode == 'allow_enabled')
     else:
         for device_id in keys:
             store.device_enabled(device_id)
@@ -102,7 +107,8 @@ def build_app_from_environment():
                       trusted_proxy_cidrs=cidrs, external_hostname=public_host)
 
 
-def verify_development_startup(dsn: str, store: PostgresJobStore, keys: dict) -> None:
+def verify_development_startup(dsn: str, store: PostgresJobStore, keys: dict,
+                               allow_enabled: bool = False) -> None:
     """Fail closed before binding; SELECT/SET LOCAL/ROLLBACK only, no live jobs.
 
     The client-to-Pooler TLS peer and hostname are checked by libpq verify-full.
@@ -130,14 +136,15 @@ def verify_development_startup(dsn: str, store: PostgresJobStore, keys: dict) ->
                 raise RuntimeError('Development transaction role did not reset')
             connection.rollback()
         # Existing adapter independently checks actual membership and effective ACL
-        # on a fresh Pooler connection. An enabled device blocks this deployment.
+        # on fresh Pooler connections. The default still blocks an enabled device;
+        # allow_enabled is only an explicit opt-in for controlled VM testing.
         for device_id in keys:
-            if store.device_enabled(device_id):
+            if store.device_enabled(device_id) and not allow_enabled:
                 raise RuntimeError('Development device gate must remain disabled')
     except Exception:
         # Do not chain connection/driver errors: they can include DSN credentials.
         raise RuntimeError('Development Session Pooler startup self-check failed (details suppressed)') from None
-    print('PASS: Development Pooler TLS, login, role rollback, ACL and disabled gate')
+    print('PASS: Development Pooler TLS, login, role rollback, ACL and device gate checked')
 
 
 # Configure a trusted HTTPS reverse proxy / ASGI ingress before using this app.

@@ -25,8 +25,8 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_ope
 def config():
     origin = os.environ.get('MUSE_PROXY_URL', '').rstrip('/')
     target = urlsplit(origin)
-    if (target.scheme != 'https' or not target.hostname or target.hostname.endswith('.supabase.co')
-        or target.username or target.password or target.query or target.fragment
+    if (target.scheme != 'https' or target.hostname != 'personal-health-hub-muse-proxy-dev.onrender.com'
+        or target.port or target.username or target.password or target.query or target.fragment
         or target.path not in ('', '/')):
         raise RuntimeError('independent public HTTPS proxy origin required')
     device_id = os.environ.get('MUSE_DEVICE_ID', '')
@@ -102,6 +102,39 @@ def claim_once(origin, device_id, key, job_id):
     return next(data for code,data in outcomes if code == 200)
 
 
+def run_disabled_check(origin, device_id, key):
+    # Run while both the DB kill switch and optional static deny-list remain on.
+    if signed(origin, device_id, key, 'GET', '/v1/device/jobs/next')[0] != 403:
+        raise RuntimeError('disabled device poll was not rejected')
+    print('PASS: signed but disabled device rejected (source of denial not identified)', flush=True)
+
+
+def run_result_submit(origin, device_id, key, timeout):
+    poll = '/v1/device/jobs/next'
+    if signed(origin, device_id, key, 'GET', poll, wrong_key=True)[0] != 403:
+        raise RuntimeError('bad device signature was accepted')
+    print('PASS: bad signature rejected', flush=True)
+    job_id = await_job(origin, device_id, key, timeout)
+    claimed = claim_once(origin, device_id, key, job_id)
+    execute_id = str(claimed['execute_id'])
+    path = f'/v1/device/jobs/{job_id}/executions/{execute_id}/access'
+    if signed(origin, device_id, key, 'GET', path)[0] != 200:
+        raise RuntimeError('initial access check failed')
+    print('PASS: one atomic claim and access check', flush=True)
+    candidate = {'execute_id': execute_id, 'candidate': {'foods': [{
+        'food_name': 'synthetic oats', 'estimated_weight_g': 25,
+        'calories': 10, 'protein': 1, 'carbs': 1, 'fat': 0, 'confidence': 0.5,
+        'estimated': True}], 'summary': 'synthetic test only'}}
+    body = json.dumps(candidate, separators=(',', ':')).encode()
+    result_path = f'/v1/device/jobs/{job_id}/result'
+    if signed(origin, device_id, key, 'POST', result_path, body)[0] != 200:
+        raise RuntimeError('synthetic candidate rejected')
+    if signed(origin, device_id, key, 'POST', result_path, body)[0] != 403:
+        raise RuntimeError('candidate was accepted twice')
+    print('PASS: synthetic result submitted once; second submission denied', flush=True)
+    print('Verify owner sees unconfirmed candidate and no meal data changed.', flush=True)
+
+
 def run_revoke_disable(origin, device_id, key, timeout):
     poll = '/v1/device/jobs/next'
     if signed(origin,device_id,key,'GET',poll,wrong_key=True)[0] != 403:
@@ -161,13 +194,16 @@ def run_expiry(origin, device_id, key, timeout):
 
 def main():
     parser=argparse.ArgumentParser(description='Outbound-only synthetic Muse device test')
-    parser.add_argument('scenario',choices=('revoke-disable','expiry'))
+    parser.add_argument('scenario',choices=('disabled-check','result-submit',
+                                            'revoke-disable','expiry'))
     parser.add_argument('--timeout-seconds',type=int,default=180)
     args=parser.parse_args()
     if not 30<=args.timeout_seconds<=900:
         raise RuntimeError('timeout must be 30-900 seconds')
     origin,device_id,key=config()
-    if args.scenario=='expiry': run_expiry(origin,device_id,key,args.timeout_seconds)
+    if args.scenario=='disabled-check': run_disabled_check(origin,device_id,key)
+    elif args.scenario=='result-submit': run_result_submit(origin,device_id,key,args.timeout_seconds)
+    elif args.scenario=='expiry': run_expiry(origin,device_id,key,args.timeout_seconds)
     else: run_revoke_disable(origin,device_id,key,args.timeout_seconds)
     print('Device HTTP checks complete; revoke/disable reasons need independent PWA/DB evidence.',flush=True)
     print('No user JWT, ticket, Service Role Key, meal photo or AI call used.',flush=True)

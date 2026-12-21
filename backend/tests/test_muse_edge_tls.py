@@ -38,7 +38,8 @@ def render_env(monkeypatch):
                 'RENDER_EXTERNAL_HOSTNAME','SUPABASE_URL','MUSE_AUTH_ALLOWED_ORIGINS',
                 'MUSE_TRUSTED_PROXY_CIDRS','PORT','MUSE_PROXY_DATABASE_DSN',
                 'MUSE_PROXY_DB_CA_PATH','MUSE_AUTH_PUBLISHABLE_KEY',
-                'MUSE_TICKET_SECRET_B64','MUSE_DEVICE_KEYS_JSON'):
+                'MUSE_TICKET_SECRET_B64','MUSE_DEVICE_KEYS_JSON',
+                 'MUSE_DEV_DEVICE_TEST_MODE'):
         monkeypatch.delenv(key, raising=False)
     config = {'MUSE_TRANSPORT_MODE':'edge_tls_only','MUSE_DEPLOYMENT_ENV':'development',
         'RENDER':'true','RENDER_EXTERNAL_HOSTNAME':HOST,'PORT':'10000',
@@ -50,7 +51,7 @@ def render_env(monkeypatch):
         'MUSE_TICKET_SECRET_B64':base64.b64encode(TICKET_KEY).decode(),
         'MUSE_DEVICE_KEYS_JSON':json.dumps({'muse-vm-dev':base64.b64encode(DEVICE_A).decode()})}
     for key, value in config.items(): monkeypatch.setenv(key,value)
-    monkeypatch.setattr(run_muse_proxy, 'verify_development_startup', lambda *args: None)
+    monkeypatch.setattr(run_muse_proxy, 'verify_development_startup', lambda *args, **kwargs: None)
     return config
 
 
@@ -125,9 +126,10 @@ def test_development_startup_rejects_version_login_or_role_leak(monkeypatch, ver
         def __exit__(self, *args): pass
         def execute(self, sql, params=None):
             self.sql = sql
+            self.params = params
             return self
         def fetchone(self):
-            if 'server_version_num' in self.sql:
+            if self.params == ('server_version_num',):
                 return (version, login, login)
             if 'has_function_privilege' in self.sql:
                 return (login, 'muse_analysis_proxy', True, False)
@@ -146,15 +148,29 @@ def test_development_startup_refuses_enabled_gate(monkeypatch):
         def __exit__(self, *args): pass
         def execute(self, sql, params=None):
             self.sql = sql
+            self.params = params
             return self
         def fetchone(self):
-            if 'server_version_num' in self.sql: return (160000, 'muse_analysis_dev_login', 'muse_analysis_dev_login')
+            if self.params == ('server_version_num',): return (160000, 'muse_analysis_dev_login', 'muse_analysis_dev_login')
             if 'has_function_privilege' in self.sql: return ('muse_analysis_dev_login', 'muse_analysis_proxy', True, False)
             return ('muse_analysis_dev_login', 'muse_analysis_dev_login')
         def rollback(self): pass
     monkeypatch.setattr(run_muse_proxy.psycopg, 'connect', lambda *a, **k: Connection())
     with pytest.raises(RuntimeError, match='self-check failed'):
         run_muse_proxy.verify_development_startup('synthetic', Disabled(), {'muse-vm-dev': b'key'})
+    # A Render Free cold start must remain possible after a separately approved
+    # operator enables the gate for controlled synthetic VM tests.
+    run_muse_proxy.verify_development_startup('synthetic', Disabled(),
+                                              {'muse-vm-dev': b'key'}, allow_enabled=True)
+
+
+def test_device_test_mode_requires_exact_operator_opt_in(monkeypatch):
+    render_env(monkeypatch)
+    monkeypatch.setattr(run_muse_proxy.Path, 'is_file', lambda path: True)
+    monkeypatch.setattr(run_muse_proxy, 'PostgresJobStore', lambda *args: MockJobStore())
+    monkeypatch.setenv('MUSE_DEV_DEVICE_TEST_MODE', 'true')
+    with pytest.raises(RuntimeError, match='unknown Development device test mode'):
+        run_muse_proxy.build_app_from_environment()
 
 
 def test_edge_start_requires_render_dev_host_port_origin_and_rejects_wildcard(monkeypatch):
