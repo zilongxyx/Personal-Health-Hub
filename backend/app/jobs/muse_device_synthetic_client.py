@@ -89,7 +89,7 @@ def await_job(origin, device_id, key, timeout):
             raise RuntimeError(f'device poll rejected HTTP {code}')
         if data.get('job_id'):
             return str(data['job_id'])
-        time.sleep(2)
+        time.sleep(3)
     raise RuntimeError('no synthetic job available before timeout')
 
 
@@ -156,7 +156,7 @@ def run_revoke_disable(origin, device_id, key, timeout):
         if signed(origin,device_id,key,'GET',access)[0] == 403:
             print('OBSERVED: access HTTP 403; verify owner PWA status is revoked separately',flush=True)
             break
-        time.sleep(2)
+        time.sleep(3)
     else: raise RuntimeError('user revoke not observed before timeout')
     print('WAIT_OPERATOR_DEVICE_DISABLE',flush=True)
     deadline=time.monotonic()+timeout
@@ -164,7 +164,7 @@ def run_revoke_disable(origin, device_id, key, timeout):
         if signed(origin,device_id,key,'GET',poll)[0] == 403:
             print('OBSERVED: device poll HTTP 403; verify operator DB gate disabled separately',flush=True)
             return
-        time.sleep(2)
+        time.sleep(3)
     raise RuntimeError('device disable not observed before timeout')
 
 

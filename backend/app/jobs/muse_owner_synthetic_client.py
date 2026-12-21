@@ -40,7 +40,7 @@ def owner_flow(client: httpx.Client, token: str, meal_id: UUID, scenario: str,
             break
         if state not in ('issued', 'claimed'):
             raise RuntimeError('unexpected synthetic job status')
-        time.sleep(2)
+        time.sleep(3)
     else:
         raise RuntimeError('synthetic job did not reach expected state before expiry')
     if scenario == 'result-submit':

@@ -33,7 +33,8 @@ class Client:
         return Response(200, {'revoked': True})
 
 
-def test_owner_result_uses_only_user_jwt_and_synthetic_meal():
+def test_owner_result_uses_only_user_jwt_and_synthetic_meal(monkeypatch):
+    monkeypatch.setattr(owner.time, 'sleep', lambda _: None)
     client = Client(['issued', 'result_ready'])
     owner.owner_flow(client, 'synthetic-test-jwt', MEAL, 'result-submit')
     grant = client.calls[0]
