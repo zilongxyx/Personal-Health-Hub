@@ -80,11 +80,12 @@ def signed(origin, device_id, key, method, path, body=b'', **kwargs):
                    headers(device_id, key, method, path, body, **kwargs), body)
 
 
-def await_job(origin, device_id, key, timeout):
+def await_job(origin, device_id, key, timeout, call=None):
+    call = call or signed
     path = '/v1/device/jobs/next'
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        code, data = signed(origin, device_id, key, 'GET', path)
+        code, data = call(origin, device_id, key, 'GET', path)
         if code != 200:
             raise RuntimeError(f'device poll rejected HTTP {code}')
         if data.get('job_id'):
@@ -93,32 +94,37 @@ def await_job(origin, device_id, key, timeout):
     raise RuntimeError('no synthetic job available before timeout')
 
 
-def claim_once(origin, device_id, key, job_id):
+def claim_once(origin, device_id, key, job_id, call=None):
+    call = call or signed
     path = f'/v1/device/jobs/{job_id}/claim'
     with ThreadPoolExecutor(max_workers=4) as workers:
-        outcomes = list(workers.map(lambda _: signed(origin,device_id,key,'POST',path),range(4)))
+        outcomes = list(workers.map(lambda _: call(origin,device_id,key,'POST',path),range(4)))
     if sum(code == 200 for code,_ in outcomes) != 1 or sum(code == 403 for code,_ in outcomes) != 3:
         raise RuntimeError('concurrent single-claim invariant failed')
     return next(data for code,data in outcomes if code == 200)
 
 
-def run_disabled_check(origin, device_id, key):
+def run_disabled_check(origin, device_id, key, call=None):
+    call = call or signed
     # Run while both the DB kill switch and optional static deny-list remain on.
-    if signed(origin, device_id, key, 'GET', '/v1/device/jobs/next')[0] != 403:
+    if call(origin, device_id, key, 'GET', '/v1/device/jobs/next')[0] != 403:
         raise RuntimeError('disabled device poll was not rejected')
-    print('PASS: signed but disabled device rejected (source of denial not identified)', flush=True)
+    print('OBSERVED: device HTTP 403; gate NOT proven (confirm DB gate independently)', flush=True)
 
 
-def run_result_submit(origin, device_id, key, timeout):
+def run_result_submit(origin, device_id, key, timeout, call=None, negative=None):
+    call = call or signed
     poll = '/v1/device/jobs/next'
-    if signed(origin, device_id, key, 'GET', poll, wrong_key=True)[0] != 403:
-        raise RuntimeError('bad device signature was accepted')
-    print('PASS: bad signature rejected', flush=True)
-    job_id = await_job(origin, device_id, key, timeout)
-    claimed = claim_once(origin, device_id, key, job_id)
+    denied = (negative(origin, device_id, key, 'GET', poll) if negative
+              else call(origin, device_id, key, 'GET', poll, wrong_key=True))
+    if denied[0] != 403:
+        raise RuntimeError('bad device credential was accepted')
+    print('PASS: bad device credential rejected', flush=True)
+    job_id = await_job(origin, device_id, key, timeout, call=call)
+    claimed = claim_once(origin, device_id, key, job_id, call=call)
     execute_id = str(claimed['execute_id'])
     path = f'/v1/device/jobs/{job_id}/executions/{execute_id}/access'
-    if signed(origin, device_id, key, 'GET', path)[0] != 200:
+    if call(origin, device_id, key, 'GET', path)[0] != 200:
         raise RuntimeError('initial access check failed')
     print('PASS: one atomic claim and access check', flush=True)
     candidate = {'execute_id': execute_id, 'candidate': {'foods': [{
@@ -127,33 +133,41 @@ def run_result_submit(origin, device_id, key, timeout):
         'estimated': True}], 'summary': 'synthetic test only'}}
     body = json.dumps(candidate, separators=(',', ':')).encode()
     result_path = f'/v1/device/jobs/{job_id}/result'
-    if signed(origin, device_id, key, 'POST', result_path, body)[0] != 200:
+    if call(origin, device_id, key, 'POST', result_path, body)[0] != 200:
         raise RuntimeError('synthetic candidate rejected')
-    if signed(origin, device_id, key, 'POST', result_path, body)[0] != 403:
+    if call(origin, device_id, key, 'POST', result_path, body)[0] != 403:
         raise RuntimeError('candidate was accepted twice')
     print('PASS: synthetic result submitted once; second submission denied', flush=True)
     print('Verify owner sees unconfirmed candidate and no meal data changed.', flush=True)
 
 
-def run_revoke_disable(origin, device_id, key, timeout):
+def run_revoke_disable(origin, device_id, key, timeout, call=None,
+                       negative=None, replay=None):
+    call = call or signed
     poll = '/v1/device/jobs/next'
-    if signed(origin,device_id,key,'GET',poll,wrong_key=True)[0] != 403:
-        raise RuntimeError('bad device signature was accepted')
-    print('PASS: bad signature rejected',flush=True)
-    job_id = await_job(origin,device_id,key,timeout)
-    fixed_headers = headers(device_id,key,'GET',poll,b'')
-    if request(origin,'GET',poll,fixed_headers)[0] != 200 or \
-       request(origin,'GET',poll,fixed_headers)[0] != 403:
+    denied = (negative(origin,device_id,key,'GET',poll) if negative
+              else call(origin,device_id,key,'GET',poll,wrong_key=True))
+    if denied[0] != 403:
+        raise RuntimeError('bad device credential was accepted')
+    print('PASS: bad device credential rejected',flush=True)
+    job_id = await_job(origin,device_id,key,timeout,call=call)
+    if replay:
+        first, second = replay(origin,device_id,key,poll)
+    else:
+        fixed_headers = headers(device_id,key,'GET',poll,b'')
+        first = request(origin,'GET',poll,fixed_headers)[0]
+        second = request(origin,'GET',poll,fixed_headers)[0]
+    if first != 200 or second != 403:
         raise RuntimeError('nonce replay was accepted')
-    print('PASS: signed poll and nonce replay rejection',flush=True)
-    claimed = claim_once(origin,device_id,key,job_id)
+    print('PASS: device poll and nonce replay rejection',flush=True)
+    claimed = claim_once(origin,device_id,key,job_id,call=call)
     access = f"/v1/device/jobs/{job_id}/executions/{claimed['execute_id']}/access"
-    if signed(origin,device_id,key,'GET',access)[0] != 200:
+    if call(origin,device_id,key,'GET',access)[0] != 200:
         raise RuntimeError('initial access check failed')
     print('PASS: single atomic claim and access; WAIT_USER_REVOKE',flush=True)
     deadline=time.monotonic()+timeout
     while time.monotonic()<deadline:
-        if signed(origin,device_id,key,'GET',access)[0] == 403:
+        if call(origin,device_id,key,'GET',access)[0] == 403:
             print('OBSERVED: access HTTP 403; verify owner PWA status is revoked separately',flush=True)
             break
         time.sleep(3)
@@ -161,19 +175,20 @@ def run_revoke_disable(origin, device_id, key, timeout):
     print('WAIT_OPERATOR_DEVICE_DISABLE',flush=True)
     deadline=time.monotonic()+timeout
     while time.monotonic()<deadline:
-        if signed(origin,device_id,key,'GET',poll)[0] == 403:
+        if call(origin,device_id,key,'GET',poll)[0] == 403:
             print('OBSERVED: device poll HTTP 403; verify operator DB gate disabled separately',flush=True)
             return
         time.sleep(3)
     raise RuntimeError('device disable not observed before timeout')
 
 
-def run_expiry(origin, device_id, key, timeout):
-    job_id = await_job(origin,device_id,key,timeout)
-    claimed = claim_once(origin,device_id,key,job_id)
+def run_expiry(origin, device_id, key, timeout, call=None):
+    call = call or signed
+    job_id = await_job(origin,device_id,key,timeout,call=call)
+    claimed = claim_once(origin,device_id,key,job_id,call=call)
     execution = str(claimed['execute_id'])
     access = f'/v1/device/jobs/{job_id}/executions/{execution}/access'
-    if signed(origin,device_id,key,'GET',access)[0] != 200:
+    if call(origin,device_id,key,'GET',access)[0] != 200:
         raise RuntimeError('initial access check failed')
     lease = datetime.fromisoformat(str(claimed['lease_expires_at']).replace('Z','+00:00'))
     wait = (lease-datetime.now(timezone.utc)).total_seconds()+2
@@ -181,13 +196,13 @@ def run_expiry(origin, device_id, key, timeout):
         raise RuntimeError('unexpected lease duration')
     print('PASS: claimed; waiting for real lease expiry (up to five minutes)',flush=True)
     time.sleep(wait)
-    if signed(origin,device_id,key,'GET',access)[0] != 403:
+    if call(origin,device_id,key,'GET',access)[0] != 403:
         raise RuntimeError('expired access was accepted')
     candidate={'execute_id':execution,'candidate':{'foods':[{
         'food_name':'synthetic oats','calories':1,'protein':0,'carbs':0,'fat':0}],
         'summary':'synthetic only'}}
     body=json.dumps(candidate,separators=(',',':')).encode()
-    if signed(origin,device_id,key,'POST',f'/v1/device/jobs/{job_id}/result',body)[0] != 403:
+    if call(origin,device_id,key,'POST',f'/v1/device/jobs/{job_id}/result',body)[0] != 403:
         raise RuntimeError('expired result was accepted')
     print('OBSERVED: after lease deadline, access and submit HTTP 403; verify no revoke/disable separately',flush=True)
 

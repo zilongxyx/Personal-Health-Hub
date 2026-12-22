@@ -16,8 +16,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, ValidationError
 from starlette.concurrency import run_in_threadpool
 from app.services.muse_authorization import (
-    AuthorizationDenied, DeviceDenied, DeviceVerifier, MealCandidate,
-    MuseAuthorizationService,
+    AuthorizationDenied, DeviceApiKeyVerifier, DeviceDenied, DeviceVerifier,
+    MealCandidate, MuseAuthorizationService,
 )
 
 
@@ -38,7 +38,8 @@ def create_app(service: MuseAuthorizationService, devices: DeviceVerifier,
                allowed_origins: set[str], transport_mode: str = 'strict_https',
                trusted_proxy_cidrs: tuple[str, ...] = (),
                external_hostname: str | None = None,
-               rate_limit_per_minute: int = 120) -> FastAPI:
+               rate_limit_per_minute: int = 120,
+               device_api_keys: DeviceApiKeyVerifier | None = None) -> FastAPI:
     if transport_mode not in {'strict_https', 'edge_tls_only'}:
         raise ValueError('unknown transport mode')
     if transport_mode == 'edge_tls_only' and (
@@ -149,6 +150,9 @@ def create_app(service: MuseAuthorizationService, devices: DeviceVerifier,
         return {'status': 'ok'}
 
     def user_token(request: Request) -> str:
+        # Device credentials must never be accepted on owner/JWT endpoints.
+        if request.headers.getlist('x-muse-device-key') or request.headers.getlist('x-device-signature'):
+            raise HTTPException(403, 'user authentication required')
         authorization = request.headers.getlist('authorization')
         if (len(authorization) != 1 or not authorization[0].startswith('Bearer ')
             or len(authorization[0]) <= 7):
@@ -161,11 +165,23 @@ def create_app(service: MuseAuthorizationService, devices: DeviceVerifier,
         return authorization[0][7:]
 
     async def verify_device(request: Request) -> tuple[str, bytes]:
-        names = ('X-Device-Id', 'X-Device-Timestamp', 'X-Device-Nonce', 'X-Device-Signature')
+        # The credential family is selected by header PRESENCE, never by whether
+        # verification succeeds. Mixed credentials, including duplicate headers,
+        # fail closed without trying another family (no API Key -> HMAC fallback).
+        api_keys = request.headers.getlist('x-muse-device-key')
+        signatures = request.headers.getlist('x-device-signature')
+        if request.headers.getlist('authorization') or (api_keys and signatures):
+            raise HTTPException(403, 'device authentication denied')
+        names = ('X-Device-Id', 'X-Device-Timestamp', 'X-Device-Nonce')
         values = [request.headers.getlist(name) for name in names]
         if any(len(parts) != 1 or not parts[0] for parts in values):
             raise HTTPException(403, 'device authentication denied')
-        device_id, timestamp, nonce, signature = (parts[0] for parts in values)
+        device_id, timestamp, nonce = (parts[0] for parts in values)
+        if api_keys:
+            if device_api_keys is None or len(api_keys) != 1 or not api_keys[0]:
+                raise HTTPException(403, 'device authentication denied')
+        elif len(signatures) != 1 or not signatures[0]:
+            raise HTTPException(403, 'device authentication denied')
         raw = bytearray()
         async for chunk in request.stream():
             if len(raw) + len(chunk) > 65536:
@@ -173,8 +189,12 @@ def create_app(service: MuseAuthorizationService, devices: DeviceVerifier,
             raw.extend(chunk)
         body = bytes(raw)
         try:
-            await run_in_threadpool(devices.verify, device_id,
-                timestamp, nonce, signature, request.method, request.url.path, body)
+            if api_keys:
+                await run_in_threadpool(device_api_keys.verify, device_id,
+                                        api_keys[0], timestamp, nonce)
+            else:
+                await run_in_threadpool(devices.verify, device_id,
+                    timestamp, nonce, signatures[0], request.method, request.url.path, body)
         except (DeviceDenied, ValueError):
             raise HTTPException(403, 'device authentication denied') from None
         except Exception:

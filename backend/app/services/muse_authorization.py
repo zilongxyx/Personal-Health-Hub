@@ -134,6 +134,67 @@ class DeviceVerifier:
             raise DeviceDenied('device authentication denied')
 
 
+@dataclass(frozen=True, repr=False)
+class DeviceApiKeyRecord:
+    """Server-side metadata only; no plaintext device API Key is stored here."""
+    key_id: str
+    device_id: str
+    digest_hex: str
+    not_before: int
+    expires_at: int
+    revoked: bool = False
+
+
+class DeviceApiKeyVerifier:
+    """Header-agnostic verifier; HTTP connector format is deliberately separate.
+
+    Replay detection rejects the SAME nonce. Unlike HMAC, a stolen bearer API Key
+    can sign neither method nor body, and an attacker can invent fresh nonces.
+    """
+    def __init__(self, records: tuple[DeviceApiKeyRecord, ...], store: JobStore,
+                 disabled: set[str] | None = None, clock=time.time):
+        if not records or len({r.key_id for r in records}) != len(records):
+            raise ValueError('unique device API Key records required')
+        if len({r.digest_hex for r in records}) != len(records):
+            raise ValueError('device API Key digest must not be shared')
+        if any(not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}', r.device_id)
+               or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', r.key_id)
+               or not re.fullmatch(r'[0-9a-f]{64}', r.digest_hex)
+               or type(r.not_before) is not int or type(r.expires_at) is not int
+               or r.not_before <= 0 or r.expires_at <= r.not_before
+               or type(r.revoked) is not bool for r in records):
+            raise ValueError('invalid device API Key metadata')
+        self._records = records
+        self._store = store
+        self._disabled = disabled or set()
+        self._clock = clock
+
+    def verify(self, device_id: str, api_key: str, timestamp: str, nonce: str) -> None:
+        if (not isinstance(api_key, str)
+            or not re.fullmatch(r'[A-Za-z0-9_-]{43,128}', api_key)
+            or not isinstance(nonce, str) or not _NONCE.fullmatch(nonce)
+            or not isinstance(device_id, str) or device_id in self._disabled):
+            raise DeviceDenied('device authentication denied')
+        try:
+            moment = int(timestamp)
+        except (ValueError, TypeError):
+            raise DeviceDenied('device authentication denied') from None
+        now = self._clock()
+        if abs(now - moment) > 60:
+            raise DeviceDenied('device authentication denied')
+        digest = hashlib.sha256(api_key.encode('ascii')).hexdigest()
+        if not any(r.device_id == device_id and not r.revoked
+                   and r.not_before <= now < r.expires_at
+                   and hmac.compare_digest(digest, r.digest_hex)
+                   for r in self._records):
+            raise DeviceDenied('device authentication denied')
+        # Same durable gate and persistent nonce storage as HMAC mode.
+        if not self._store.device_enabled(device_id):
+            raise DeviceDenied('device authentication denied')
+        if not self._store.consume_device_nonce(device_id, nonce):
+            raise DeviceDenied('device authentication denied')
+
+
 class MuseAuthorizationService:
     def __init__(self, store: JobStore, ticket_deriver: TicketDeriver,
                  allowed_devices: set[str]):

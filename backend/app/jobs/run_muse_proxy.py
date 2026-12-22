@@ -5,6 +5,7 @@ member of muse_analysis_proxy, an HTTPS ingress, and independently managed
 secrets. This module intentionally never reads backend SUPABASE_SECRET_KEY.
 """
 import base64
+from datetime import datetime
 import json
 import os
 import re
@@ -15,9 +16,43 @@ import psycopg
 from psycopg.conninfo import conninfo_to_dict
 from app.api.muse_auth_api import create_app
 from app.services.muse_authorization import (
-    DeviceVerifier, MuseAuthorizationService, SupabaseUserClient, TicketDeriver,
+    DeviceApiKeyRecord, DeviceApiKeyVerifier, DeviceVerifier, MuseAuthorizationService,
+    SupabaseUserClient, TicketDeriver,
 )
 from app.services.muse_store import PostgresJobStore
+
+
+def load_device_api_key_records(raw: str, allowed_devices: set[str]) -> tuple[DeviceApiKeyRecord, ...]:
+    """Strict Development secret config: digest + metadata, never plaintext keys."""
+    def utc_epoch(value: str) -> int:
+        if not isinstance(value, str) or not re.fullmatch(
+            r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z', value):
+            raise ValueError('UTC second precision required')
+        return int(datetime.fromisoformat(value[:-1] + '+00:00').timestamp())
+
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, list) or not 1 <= len(data) <= 16:
+            raise ValueError('invalid device API Key list')
+        records = []
+        for item in data:
+            if (not isinstance(item, dict) or set(item) !=
+                {'key_id', 'device_id', 'sha256', 'not_before', 'expires_at', 'revoked'}
+                or item['device_id'] not in allowed_devices):
+                raise ValueError('invalid device API Key metadata')
+            records.append(DeviceApiKeyRecord(item['key_id'], item['device_id'],
+                item['sha256'], utc_epoch(item['not_before']),
+                utc_epoch(item['expires_at']), item['revoked']))
+        # Also validates unique IDs, digest uniqueness, time bounds and flags.
+        DeviceApiKeyVerifier(tuple(records), _NoDeviceDatabase())
+        return tuple(records)
+    except (ValueError, TypeError, KeyError, OverflowError):
+        # JSON/parser details can contain accidentally pasted plaintext secrets.
+        raise RuntimeError('invalid Development device API Key digest config') from None
+
+
+class _NoDeviceDatabase:
+    """Construction-time validation only: never authenticates a request."""
 
 
 def build_app_from_environment():
@@ -86,6 +121,13 @@ def build_app_from_environment():
         raise RuntimeError('dedicated device keys required')
     keys = {device_id: base64.b64decode(encoded, validate=True)
             for device_id, encoded in raw_keys.items()}
+    api_key_config = os.environ.get('MUSE_DEVICE_API_KEYS_JSON', '')
+    if 'MUSE_DEVICE_API_KEYS_JSON' in os.environ and not api_key_config.strip():
+        raise RuntimeError('device API Key digest config must not be empty')
+    if api_key_config and not (render_mode and transport_mode == 'edge_tls_only'
+                               and os.environ.get('MUSE_DEPLOYMENT_ENV') == 'development'):
+        raise RuntimeError('device API Key mode is Development Render-only')
+    records = load_device_api_key_records(api_key_config, set(keys)) if api_key_config else ()
     store = PostgresJobStore(user_client, dsn, deriver)
     # Render Development startup probe: verify-full connection, transaction role
     # rollback and device gate. Explicit operator opt-in is required before an
@@ -101,10 +143,13 @@ def build_app_from_environment():
         for device_id in keys:
             store.device_enabled(device_id)
     service = MuseAuthorizationService(store, deriver, set(keys))
-    verifier = DeviceVerifier(keys, store,
-        disabled=set(filter(None, (part.strip() for part in os.environ.get('MUSE_DISABLED_DEVICES', '').split(',')))))
+    disabled = set(filter(None, (part.strip() for part in
+        os.environ.get('MUSE_DISABLED_DEVICES', '').split(','))))
+    verifier = DeviceVerifier(keys, store, disabled=disabled)
+    api_keys = DeviceApiKeyVerifier(records, store, disabled=disabled) if records else None
     return create_app(service, verifier, origins, transport_mode=transport_mode,
-                      trusted_proxy_cidrs=cidrs, external_hostname=public_host)
+                      trusted_proxy_cidrs=cidrs, external_hostname=public_host,
+                      device_api_keys=api_keys)
 
 
 def verify_development_startup(dsn: str, store: PostgresJobStore, keys: dict,

@@ -39,7 +39,7 @@ def render_env(monkeypatch):
                 'MUSE_TRUSTED_PROXY_CIDRS','PORT','MUSE_PROXY_DATABASE_DSN',
                 'MUSE_PROXY_DB_CA_PATH','MUSE_AUTH_PUBLISHABLE_KEY',
                 'MUSE_TICKET_SECRET_B64','MUSE_DEVICE_KEYS_JSON',
-                 'MUSE_DEV_DEVICE_TEST_MODE'):
+                 'MUSE_DEV_DEVICE_TEST_MODE','MUSE_DEVICE_API_KEYS_JSON'):
         monkeypatch.delenv(key, raising=False)
     config = {'MUSE_TRANSPORT_MODE':'edge_tls_only','MUSE_DEPLOYMENT_ENV':'development',
         'RENDER':'true','RENDER_EXTERNAL_HOSTNAME':HOST,'PORT':'10000',

@@ -12,8 +12,8 @@ def test_disabled_check_requires_rejection(monkeypatch):
 
 
 def test_result_submit_is_one_time_and_has_no_private_fields(monkeypatch):
-    monkeypatch.setattr(client, 'await_job', lambda *args: '11111111-1111-1111-1111-111111111111')
-    monkeypatch.setattr(client, 'claim_once', lambda *args: {'execute_id':
+    monkeypatch.setattr(client, 'await_job', lambda *args, **kwargs: '11111111-1111-1111-1111-111111111111')
+    monkeypatch.setattr(client, 'claim_once', lambda *args, **kwargs: {'execute_id':
         '22222222-2222-2222-2222-222222222222'})
     seen = []
     def fake_signed(origin, device_id, key, method, path, body=b'', **kwargs):
